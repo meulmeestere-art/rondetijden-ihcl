@@ -40,8 +40,8 @@ REQUEST_TIMEOUT = 5
 MAX_WORKERS = 10
 
 # Rondes buiten deze grenzen tellen niet mee (rondje stilstaan, meting mist een passage).
-# 9,2 sluit ook binnendoor gereden rondes midden in een sessie uit, zoals in rondetijden-data.
-MIN_LAP_SECONDS = 9.2
+# Eerste en laatste ronde van een sessie tellen sowieso niet mee voor PR en dag beste.
+MIN_LAP_SECONDS = 8.9
 MAX_LAP_SECONDS = 18.0
 
 COMPACT_TOP = "1.1rem"  # ruimte boven de kop in de compacte weergave
