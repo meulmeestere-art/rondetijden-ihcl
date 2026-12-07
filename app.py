@@ -39,8 +39,9 @@ REFRESH_SECONDS = 3  # verversing van het scherm en levensduur van de cache
 REQUEST_TIMEOUT = 5
 MAX_WORKERS = 10
 
-# Rondes buiten deze grenzen tellen niet mee (rondje stilstaan, meting mist een passage)
-MIN_LAP_SECONDS = 9.0
+# Rondes buiten deze grenzen tellen niet mee (rondje stilstaan, meting mist een passage).
+# 9,2 sluit ook binnendoor gereden rondes midden in een sessie uit, zoals in rondetijden-data.
+MIN_LAP_SECONDS = 9.2
 MAX_LAP_SECONDS = 18.0
 
 COMPACT_TOP = "1.1rem"  # ruimte boven de kop in de compacte weergave
@@ -109,70 +110,77 @@ def parse_ts(value: str | None) -> datetime | None:
     return dt.astimezone(TIMEZONE)
 
 
-def fetch_skater(session: requests.Session, activity: dict) -> dict | None:
-    """Haalt de sessies van een rijder op en bouwt een tabelrij.
+def build_row(activity: dict, data: dict) -> dict | None:
+    """Bouwt de tabelrij van een rijder uit het antwoord van Speedhive.
 
-    Rondes buiten MIN_LAP_SECONDS en MAX_LAP_SECONDS worden genegeerd. Dag beste
-    en aantal rondes komen uit deze gefilterde lijst.
+    Rondes buiten MIN_LAP_SECONDS en MAX_LAP_SECONDS worden genegeerd. Per
+    sessie (blok op het ijs) tellen de eerste en de laatste ronde niet mee voor
+    PR, dag beste en topsnelheid: de eerste is de inrijronde en de laatste is de
+    uitrijronde, waarbij rijders vaak binnendoor gaan. Die rondes blijven wel
+    zichtbaar in de tabel, maar zonder PR of pijl. Dezelfde regel gebruikt
+    rondetijden.py in de data-repo voor de flying laps.
     """
-    url = f"{API_BASE}/training/activities/{activity.get('id')}/sessions"
-    resp = session.get(url, timeout=REQUEST_TIMEOUT, verify=VERIFY_SSL)
-    resp.raise_for_status()
-    data = resp.json()
-    if not isinstance(data, dict):
-        raise ValueError("onverwacht antwoord")
-
-    laps = []  # (sorteersleutel, passeertijd, duur, ruwe ronde)
-    for sess in data.get("sessions") or []:
+    # (sorteersleutel, passeertijd, duur, ruwe ronde, sessie, telt mee)
+    laps = []
+    for sess_nr, sess in enumerate(data.get("sessions") or []):
         if not isinstance(sess, dict):
             continue
-        for lap in sess.get("laps") or []:
-            if not isinstance(lap, dict):
-                continue
+        raw = [lap for lap in (sess.get("laps") or []) if isinstance(lap, dict)]
+        last_index = len(raw) - 1
+        for i, lap in enumerate(raw):
             try:
                 duration = float(lap.get("duration"))
             except (TypeError, ValueError):
                 continue
-            if MIN_LAP_SECONDS <= duration <= MAX_LAP_SECONDS:
-                start = parse_ts(lap.get("dateTimeStart"))
-                # dateTimeStart is het begin van de ronde. De passering over de
-                # lijn is het einde: start plus rondetijd.
-                passed = start + timedelta(seconds=duration) if start else None
-                laps.append((passed.timestamp() if passed else 0.0, passed, duration, lap))
+            if not MIN_LAP_SECONDS <= duration <= MAX_LAP_SECONDS:
+                continue
+            start = parse_ts(lap.get("dateTimeStart"))
+            # dateTimeStart is het begin van de ronde. De passering over de
+            # lijn is het einde: start plus rondetijd.
+            passed = start + timedelta(seconds=duration) if start else None
+            counts = 0 < i < last_index  # niet de in- of uitrijronde van de sessie
+            laps.append((passed.timestamp() if passed else 0.0, passed, duration, lap, sess_nr, counts))
 
     if not laps:
         return None
 
     laps.sort(key=lambda item: item[0])
     last = laps[-1]
-    # Hoogste snelheid van de laatste drie rondes. Bij flying laps is de laatste
-    # ronde de uitrijronde, terwijl de snelle ronde daarvoor zat.
+    counting = [item for item in laps if item[5]]
+
+    # Hoogste snelheid van de laatste drie meetellende rondes. Bij flying laps is
+    # de laatste ronde de uitrijronde, terwijl de snelle ronde daarvoor zat.
     speeds = []
-    for item in laps[-3:]:
+    for item in counting[-3:]:
         try:
             speeds.append(float((item[3].get("speed") or {}).get("kph")))
         except (TypeError, ValueError):
             pass
     speed = max(speeds) if speeds else 0.0
 
-    best = min(item[2] for item in laps)
+    best = min((item[2] for item in counting), default=None)
 
     def status_of(index: int) -> str:
-        """Eigen status op basis van de gefilterde rondes.
+        """Eigen status op basis van de meetellende rondes.
 
-        De status van Speedhive rekent ook mee met rondes buiten de grenzen,
-        waardoor een echte beste ronde soms geen PR krijgt. PR geldt hier alleen
-        voor de ronde die gelijk is aan de dag beste.
+        De status van Speedhive rekent ook mee met in- en uitrijrondes en met
+        rondes buiten de grenzen, waardoor een binnendoor gereden uitrijronde
+        als PR verschijnt. PR geldt hier alleen voor een meetellende ronde die
+        gelijk is aan de dag beste.
         """
-        duration = laps[index][2]
+        duration, same_session, counts = laps[index][2], laps[index][4], laps[index][5]
+        if not counts:
+            return "NONE"
         if duration == best:
             return "REPORTBEST"
         if index == 0:
             return "NONE"
-        previous = laps[index - 1][2]
-        if duration < previous:
+        prev = laps[index - 1]
+        if prev[4] != same_session or not prev[5]:
+            return "NONE"
+        if duration < prev[2]:
             return "FASTER"
-        if duration > previous:
+        if duration > prev[2]:
             return "SLOWER"
         return "NONE"
 
@@ -197,6 +205,17 @@ def fetch_skater(session: requests.Session, activity: dict) -> dict | None:
         "kph": speed or None,
         "best": best,
     }
+
+
+def fetch_skater(session: requests.Session, activity: dict) -> dict | None:
+    """Haalt de sessies van een rijder op en bouwt een tabelrij."""
+    url = f"{API_BASE}/training/activities/{activity.get('id')}/sessions"
+    resp = session.get(url, timeout=REQUEST_TIMEOUT, verify=VERIFY_SSL)
+    resp.raise_for_status()
+    data = resp.json()
+    if not isinstance(data, dict):
+        raise ValueError("onverwacht antwoord")
+    return build_row(activity, data)
 
 
 @st.cache_resource
@@ -458,7 +477,9 @@ def build_table(df: pd.DataFrame, now: datetime) -> str:
         passed = r.passed
         active = passed is not None and (now - passed).total_seconds() <= ACTIVE_SECONDS
         time_txt = passed.strftime("%H:%M:%S") if passed is not None else "-"
-        star = '<span class="star">★</span>' if r.best == fastest else ""
+        has_best = r.best is not None and not pd.isna(r.best)
+        star = '<span class="star">★</span>' if has_best and r.best == fastest else ""
+        best_txt = f"{r.best:.3f}{star}" if has_best else "-"
         kph = f"{r.kph:.1f}" if r.kph and not pd.isna(r.kph) else "-"
         rows.append(
             f'<tr class="{"now" if active else ""}">'
@@ -468,7 +489,7 @@ def build_table(df: pd.DataFrame, now: datetime) -> str:
             f"<td>{fmt_lap(r.lap2, r.st2)}</td>"
             f"<td>{fmt_lap(r.lap3, r.st3)}</td>"
             f"<td>{kph}</td>"
-            f'<td class="best">{r.best:.3f}{star}</td>'
+            f'<td class="best">{best_txt}</td>'
             "</tr>"
         )
     head = (
@@ -495,13 +516,18 @@ def build_legend(df: pd.DataFrame) -> str:
 
 
 def build_kpis(df: pd.DataFrame, meta: dict, now: datetime) -> str:
-    fastest_row = df.loc[df["best"].idxmin()]
+    ranked = df.dropna(subset=["best"])
+    fastest_row = ranked.loc[ranked["best"].idxmin()] if not ranked.empty else None
     last_pass = df["passed"].dropna().max() if df["passed"].notna().any() else None
     last_pass_txt = last_pass.strftime("%H:%M:%S") if last_pass is not None else "-"
     last_pass_ago = ago_text((now - last_pass).total_seconds()) if last_pass is not None else ""
     cards = [
         ("Op het ijs", f'<span class="live"></span>{len(df)}', f"Trainingsdag {meta['date']}" if meta["date"] else "Rijders met tijden"),
-        ("Snelste ronde", f"{fastest_row['best']:.3f}", html.escape(str(fastest_row["rider"]))),
+        (
+            "Snelste ronde",
+            f"{fastest_row['best']:.3f}" if fastest_row is not None else "-",
+            html.escape(str(fastest_row["rider"])) if fastest_row is not None else "",
+        ),
         ("Laatste passering", last_pass_txt, last_pass_ago),
         ("Laatste controle", now.strftime("%H:%M:%S"), f"ververst elke {REFRESH_SECONDS} seconden"),
     ]
